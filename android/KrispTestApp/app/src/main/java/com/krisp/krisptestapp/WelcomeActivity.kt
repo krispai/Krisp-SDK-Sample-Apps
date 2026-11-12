@@ -5,7 +5,7 @@ import android.os.Bundle
 import com.krisp.krisptestapp.databinding.ActivityWelcomeBinding
 
 /** Start page: SDK version and the choice of testing mode, like the iOS app's WelcomeView. */
-class WelcomeActivity : KrispPageActivity() {
+class WelcomeActivity : KrispActivity() {
 
     private lateinit var binding: ActivityWelcomeBinding
 
@@ -29,9 +29,5 @@ class WelcomeActivity : KrispPageActivity() {
             val message = getString(R.string.msg_sdk_load_failed)
             showError(getString(R.string.title_sdk_error), if (reason.isEmpty()) message else "$message\n\nSDK: $reason")
         }
-    }
-
-    override fun onModelPicked(loaded: Boolean) {
-        // No model picker on this page.
     }
 }

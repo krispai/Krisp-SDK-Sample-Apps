@@ -12,14 +12,14 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.launch
 import android.util.Log
-import java.io.FileOutputStream
+import android.widget.TextView
 import java.io.IOException
 import java.util.concurrent.atomic.AtomicBoolean
 
 /** File Processing page: runs NC over a WAV file and reports benchmark stats, like the iOS app's FileProcessingView. */
 class WavProcessActivity : KrispPageActivity() {
 
-    private class ProcessedAudio(val buffer: NativeAudioBuffer, val header: WavHeader, val stats: WavProcessingStats)
+    private class ProcessingResult(val buffer: NativeAudioBuffer, val header: WavHeader, val stats: WavProcessingStats)
 
     private lateinit var binding: ActivityMainBinding
     private var selectedWavUri: Uri? = null
@@ -27,21 +27,13 @@ class WavProcessActivity : KrispPageActivity() {
     private var selectedWavSize: Long = -1 // bytes, -1 when the provider doesn't tell
     private var selectedWavHeader: WavHeader? = null
     private var processJob: Job? = null
-    // The processed WAV, in native memory (a long recording doesn't fit in the Java heap).
-    private var processedAudio: NativeAudioBuffer? = null
-    // The processed audio's format (its input's), for the header of the saved WAV.
-    private var processedFormat: WavHeader? = null
     // The output of the run in progress, until it's handed over to processedAudio (freed if the run fails).
     @Volatile private var inFlightOutput: NativeAudioBuffer? = null
-    private var processedSaved = false
     // Set by Stop (and onDestroy); checked by the processing loop before every frame, like the iOS app's stopFlag.
     private val stopRequested = AtomicBoolean(false)
 
     // Not processJob.isActive: the job is still active while its finally block refreshes the UI.
     private var isProcessing = false
-    private var isSaving = false
-    // The low-precision setting the shown result was processed with, null when there is no result.
-    private var lastRunLowPrecision: Boolean? = null
 
     companion object {
         private const val TAG = "WavProcess"
@@ -49,11 +41,7 @@ class WavProcessActivity : KrispPageActivity() {
 
     /** Drops the processed audio and its stats, e.g. when a different WAV or model is loaded. */
     private fun clearProcessed() {
-        processedAudio?.release()
-        processedAudio = null
-        processedFormat = null
-        processedSaved = false
-        lastRunLowPrecision = null
+        releaseProcessedAudio()
         showStats(null)
     }
 
@@ -119,49 +107,6 @@ class WavProcessActivity : KrispPageActivity() {
         }
     }
 
-    private val saveProcessed = registerForActivityResult(ActivityResultContracts.CreateDocument("audio/wav")) { uri: Uri? ->
-        val audio = processedAudio
-        val format = processedFormat
-        if (uri == null || audio == null || format == null) {
-            if (audio != null) binding.textProcessStatus.text = getString(R.string.txt_save_canceled)
-            return@registerForActivityResult
-        }
-        // A header made for the audio actually written: the input's may give a wrong size.
-        val header = monoWavHeader(format.audioFormat, format.bitsPerSample, format.sampleRate, audio.size)
-        // Hundreds of MB can take a while to write: do it off the UI thread, with the buttons locked so the buffer
-        // can't be freed (by loading another file) while it's being written.
-        isSaving = true
-        binding.textProcessStatus.text = getString(R.string.txt_saving)
-        refreshUi()
-        lifecycleScope.launch {
-            try {
-                withContext(Dispatchers.IO) {
-                    contentResolver.openFileDescriptor(uri, "w")?.use { pfd ->
-                        // Header first, then the samples straight from native memory, on the same file descriptor.
-                        // The stream isn't closed: that would close the descriptor the samples still go to.
-                        FileOutputStream(pfd.fileDescriptor).write(header)
-                        audio.writeTo(pfd.fd)
-                    } ?: throw IllegalStateException("Unable to open the destination file")
-                }
-                processedSaved = true
-                binding.textProcessStatus.text = getString(R.string.txt_saved_to, displayName(uri))
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (t: Throwable) {
-                processedSaved = false
-                binding.textProcessStatus.text = getString(R.string.txt_save_failed, t.message ?: t.javaClass.simpleName)
-                Log.e(TAG, "Saving processed audio failed for $uri", t)
-            } finally {
-                isSaving = false
-                if (isDestroyed) {
-                    audio.release() // onDestroy left it to us, it was being written
-                } else {
-                    refreshUi()
-                }
-            }
-        }
-    }
-
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
@@ -191,10 +136,7 @@ class WavProcessActivity : KrispPageActivity() {
                 startProcessing()
             }
         }
-        binding.buttonSave.setOnClickListener {
-            if (processedAudio == null) return@setOnClickListener
-            saveProcessed.launch(suggestedOutputName())
-        }
+        binding.buttonSave.setOnClickListener { saveProcessedAudio(suggestedOutputName()) }
 
         showStats(null)
     }
@@ -242,8 +184,8 @@ class WavProcessActivity : KrispPageActivity() {
                     // Long-running WAV processing
                     processWavFile(wavUri, wavSize, lowPrecision)
                 }
-                processedAudio = result.buffer
-                processedFormat = result.header
+                val format = result.header
+                setProcessedAudio(ProcessedAudio(result.buffer, format.audioFormat, format.bitsPerSample, format.sampleRate))
                 inFlightOutput = null
                 lastRunLowPrecision = lowPrecision
                 showStats(result.stats)
@@ -288,8 +230,11 @@ class WavProcessActivity : KrispPageActivity() {
         )
     }
 
+    override val statusView: TextView
+        get() = binding.textProcessStatus
+
     /** Enables/labels the buttons and sets the ✔/✘ marks from the current state, like the iOS view's bindings. */
-    private fun refreshUi() {
+    override fun refreshUi() {
         val busy = isProcessing || isSaving
         binding.buttonWavFile.isEnabled = !busy
         binding.buttonModelFile.isEnabled = !busy
@@ -310,13 +255,7 @@ class WavProcessActivity : KrispPageActivity() {
 
     /** Shows frame progress, processing time and speed; null (nothing processed) shows placeholders. */
     private fun showStats(stats: WavProcessingStats?) {
-        // Which setting the shown numbers were measured with: the checkbox may have changed since.
-        val cpuFp16 = getString(if (KrispSdk.cpuHasFp16) R.string.txt_yes else R.string.txt_no)
-        binding.textPrecision.text = when (lastRunLowPrecision) {
-            null -> getString(R.string.txt_precision_none, cpuFp16)
-            true -> getString(R.string.txt_precision, getString(R.string.txt_on), cpuFp16)
-            false -> getString(R.string.txt_precision, getString(R.string.txt_off), cpuFp16)
-        }
+        binding.textPrecision.text = precisionText()
         if (stats == null) {
             binding.textFrames.text = getString(R.string.txt_frames, 0L, 0L)
             binding.textAudioDuration.text = getString(R.string.txt_audio_duration_none)
@@ -336,7 +275,7 @@ class WavProcessActivity : KrispPageActivity() {
      * [inputSize] is the WAV file's size, -1 if unknown; [lowPrecision] is the NC session's
      * enableLowPrecisionExecution.
      */
-    private fun processWavFile(uri: Uri, inputSize: Long, lowPrecision: Boolean): ProcessedAudio {
+    private fun processWavFile(uri: Uri, inputSize: Long, lowPrecision: Boolean): ProcessingResult {
         var header: WavHeader? = null
         val processor = WavStreamProcessor(
             openInput = { contentResolver.openInputStream(uri) ?: throw IllegalStateException("Unable to open $uri") },
@@ -355,7 +294,7 @@ class WavProcessActivity : KrispPageActivity() {
             val stats = processor.process(inputSize) { capacity ->
                 NativeAudioBuffer.allocate(capacity).also { inFlightOutput = it }
             }
-            return ProcessedAudio(checkNotNull(inFlightOutput), checkNotNull(header), stats)
+            return ProcessingResult(checkNotNull(inFlightOutput), checkNotNull(header), stats)
         } catch (t: Throwable) {
             inFlightOutput?.release()
             inFlightOutput = null
@@ -367,12 +306,7 @@ class WavProcessActivity : KrispPageActivity() {
         // The processing loop is blocking native work: the flag stops it, cancelling the job alone would not.
         stopRequested.set(true)
         processJob?.cancel()
-        if (!isSaving) {
-            // A save in progress frees the buffer itself when it's done writing.
-            processedAudio?.release()
-            processedAudio = null
-        }
-        super.onDestroy()
+        super.onDestroy() // frees the processed audio
     }
 
 }

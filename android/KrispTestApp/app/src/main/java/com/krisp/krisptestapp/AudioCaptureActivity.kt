@@ -11,6 +11,7 @@ import android.provider.Settings
 import android.util.Log
 import android.view.View
 import android.view.WindowManager
+import android.widget.TextView
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AlertDialog
 import androidx.core.app.ActivityCompat
@@ -22,7 +23,6 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import java.io.FileOutputStream
 import java.util.Locale
 
 /**
@@ -47,14 +47,8 @@ class AudioCaptureActivity : KrispPageActivity() {
     // Why a running capture was asked to stop (a status string), null until then.
     private var stopReason: Int? = null
 
-    // The last capture's processed audio (raw floats, in native memory), savable as a WAV.
-    private var processedAudio: NativeAudioBuffer? = null
-    private var processedSampleRate = 0
-    private var processedSaved = false
-    private var isSaving = false
-    // Stats and low-precision setting of the shown capture, null when there is none.
+    // Stats of the shown capture, null when there is none.
     private var lastStats: CaptureStats? = null
-    private var lastRunLowPrecision: Boolean? = null
 
     private val isCapturing: Boolean
         get() = capturer != null
@@ -88,45 +82,6 @@ class AudioCaptureActivity : KrispPageActivity() {
             }
         }
 
-    private val saveProcessed = registerForActivityResult(ActivityResultContracts.CreateDocument("audio/wav")) { uri: Uri? ->
-        val audio = processedAudio
-        if (uri == null || audio == null) {
-            if (audio != null) binding.textCaptureStatus.text = getString(R.string.txt_save_canceled)
-            return@registerForActivityResult
-        }
-        val sampleRate = processedSampleRate
-        isSaving = true
-        binding.textCaptureStatus.text = getString(R.string.txt_saving)
-        refreshUi()
-        lifecycleScope.launch {
-            try {
-                withContext(Dispatchers.IO) {
-                    contentResolver.openFileDescriptor(uri, "w")?.use { pfd ->
-                        // Header first, then the samples straight from native memory, on the same file descriptor.
-                        // The stream isn't closed: that would close the descriptor the samples still go to.
-                        FileOutputStream(pfd.fileDescriptor).write(floatMonoWavHeader(sampleRate, audio.size))
-                        audio.writeTo(pfd.fd)
-                    } ?: throw IllegalStateException("Unable to open the destination file")
-                }
-                processedSaved = true
-                binding.textCaptureStatus.text = getString(R.string.txt_saved_to, displayName(uri))
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (t: Throwable) {
-                processedSaved = false
-                binding.textCaptureStatus.text = getString(R.string.txt_save_failed, t.message ?: t.javaClass.simpleName)
-                Log.e(TAG, "Saving captured audio failed for $uri", t)
-            } finally {
-                isSaving = false
-                if (isDestroyed) {
-                    audio.release() // onDestroy left it to us, it was being written
-                } else {
-                    refreshUi()
-                }
-            }
-        }
-    }
-
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         binding = ActivityAudioCaptureBinding.inflate(layoutInflater)
@@ -153,8 +108,8 @@ class AudioCaptureActivity : KrispPageActivity() {
         }
         binding.groupCaptureMode.setOnCheckedChangeListener { _, _ -> refreshUi() }
         binding.buttonSave.setOnClickListener {
-            if (processedAudio == null) return@setOnClickListener
-            saveProcessed.launch("capture_processed_${processedSampleRate}hz.wav")
+            val audio = processedAudio ?: return@setOnClickListener
+            saveProcessedAudio("capture_processed_${audio.sampleRate}hz.wav")
         }
 
         showStats(null)
@@ -180,12 +135,7 @@ class AudioCaptureActivity : KrispPageActivity() {
         handler.removeCallbacks(progressTick)
         // Nobody will see or save the rest: drop it rather than process it (its output is freed in onCaptureFinished).
         capturer?.cancel()
-        if (!isSaving) {
-            // A save in progress frees the buffer itself when it's done writing.
-            processedAudio?.release()
-            processedAudio = null
-        }
-        super.onDestroy()
+        super.onDestroy() // frees the processed audio
     }
 
     override fun onModelPicked(loaded: Boolean) {
@@ -325,8 +275,8 @@ class AudioCaptureActivity : KrispPageActivity() {
         }
 
         if (output != null && stats.processedFrames > 0) {
-            processedAudio = output
-            processedSampleRate = stats.sampleRate
+            // The capture runs NC on 32-bit float frames.
+            setProcessedAudio(ProcessedAudio(output, WAVE_FORMAT_IEEE_FLOAT, 32, stats.sampleRate))
         } else {
             output?.release()
         }
@@ -347,11 +297,8 @@ class AudioCaptureActivity : KrispPageActivity() {
 
     /** Drops the last capture's audio and stats, e.g. when a different model is loaded. */
     private fun clearProcessed() {
-        processedAudio?.release()
-        processedAudio = null
-        processedSaved = false
+        releaseProcessedAudio()
         lastStats = null
-        lastRunLowPrecision = null
         showStats(null)
     }
 
@@ -363,7 +310,10 @@ class AudioCaptureActivity : KrispPageActivity() {
         )
     }
 
-    private fun refreshUi() {
+    override val statusView: TextView
+        get() = binding.textCaptureStatus
+
+    override fun refreshUi() {
         val busy = isCapturing || isPreparing || isSaving
         binding.buttonModelFile.isEnabled = !busy
         binding.checkboxLowPrecision.isEnabled = !busy
@@ -404,12 +354,7 @@ class AudioCaptureActivity : KrispPageActivity() {
 
     /** Shows a capture's stats; null (no capture) shows placeholders. */
     private fun showStats(stats: CaptureStats?) {
-        val cpuFp16 = getString(if (KrispSdk.cpuHasFp16) R.string.txt_yes else R.string.txt_no)
-        binding.textPrecision.text = when (lastRunLowPrecision) {
-            null -> getString(R.string.txt_precision_none, cpuFp16)
-            true -> getString(R.string.txt_precision, getString(R.string.txt_on), cpuFp16)
-            false -> getString(R.string.txt_precision, getString(R.string.txt_off), cpuFp16)
-        }
+        binding.textPrecision.text = precisionText()
         if (stats == null) {
             binding.textMinutes.text = getString(R.string.txt_minutes_processed, 0L)
             binding.textCaptureAudio.text = getString(R.string.txt_capture_audio_none)

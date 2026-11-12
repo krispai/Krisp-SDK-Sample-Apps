@@ -2,28 +2,27 @@ package com.krisp.krisptestapp
 
 import android.app.ActivityManager
 import android.content.Intent
-import android.content.res.Configuration
 import android.net.Uri
-import android.os.Build
 import android.provider.OpenableColumns
 import android.util.Log
-import android.view.View
 import android.widget.TextView
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AlertDialog
-import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
-import androidx.core.view.ViewCompat
-import androidx.core.view.WindowCompat
-import androidx.core.view.WindowInsetsCompat
 import androidx.documentfile.provider.DocumentFile
+import androidx.lifecycle.lifecycleScope
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.io.FileOutputStream
 
 /**
- * What the test pages (file processing, audio capture) share: system bar insets, error dialogs, ✔/✘ status marks,
- * file name/size lookups, the free memory check, and picking + loading the model (one model for all pages, see
- * [KrispSdk]).
+ * What the test pages (file processing, audio capture) share: ✔/✘ status marks, file name/size lookups, the free
+ * memory check, picking + loading the model (one model for all pages, see [KrispSdk]), and the processed audio of the
+ * last run with its precision line and its save.
  */
-abstract class KrispPageActivity : AppCompatActivity() {
+abstract class KrispPageActivity : KrispActivity() {
 
     companion object {
         private const val TAG = "KrispPage"
@@ -31,37 +30,34 @@ abstract class KrispPageActivity : AppCompatActivity() {
         fun megabytes(bytes: Long) = bytes / (1024.0 * 1024.0)
     }
 
+    /** Processed audio in native memory, savable as a mono WAV of [audioFormat] (1 = PCM, 3 = IEEE float). */
+    protected class ProcessedAudio(
+        val buffer: NativeAudioBuffer,
+        val audioFormat: Int,
+        val bitsPerSample: Int,
+        val sampleRate: Int,
+    )
+
+    // The last run's processed audio, in native memory (a long recording doesn't fit in the Java heap); null when
+    // there is none.
+    protected var processedAudio: ProcessedAudio? = null
+        private set
+    protected var processedSaved = false
+        private set
+    // A save is writing processedAudio. The page locks its controls meanwhile, so nothing frees the audio under it.
+    protected var isSaving = false
+        private set
+    // The low-precision setting the shown result was measured with, null when there is no result.
+    protected var lastRunLowPrecision: Boolean? = null
+
     /** Called after a model was picked: [loaded] is false when the SDK rejected it (the previous one stays). */
     protected abstract fun onModelPicked(loaded: Boolean)
 
-    /**
-     * Android 15+ lays apps targeting SDK 35 out edge-to-edge: the page starts under the status bar and ends under the
-     * navigation bar. Pad [root] by their sizes so the content stays visible, and pick system bar icon colors that show
-     * on the page background (the bars are transparent there).
-     */
-    protected fun applySystemBarInsets(root: View) {
-        ViewCompat.setOnApplyWindowInsetsListener(root) { view, insets ->
-            val bars = insets.getInsets(WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout())
-            view.setPadding(bars.left, bars.top, bars.right, bars.bottom)
-            insets
-        }
-        if (Build.VERSION.SDK_INT >= 35) {
-            val night = (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) ==
-                Configuration.UI_MODE_NIGHT_YES
-            WindowCompat.getInsetsController(window, window.decorView).apply {
-                isAppearanceLightStatusBars = !night
-                isAppearanceLightNavigationBars = !night
-            }
-        }
-    }
+    /** The page's status line, where a save reports its progress and outcome. */
+    protected abstract val statusView: TextView
 
-    protected fun showError(title: String, message: String) {
-        AlertDialog.Builder(this)
-            .setTitle(title)
-            .setMessage(message)
-            .setPositiveButton(android.R.string.ok, null)
-            .show()
-    }
+    /** Enables the page's controls and sets its ✔/✘ marks from its state; also called when a save starts and ends. */
+    protected abstract fun refreshUi()
 
     protected fun setStatusMark(view: TextView, ok: Boolean) {
         view.text = getString(if (ok) R.string.status_ok else R.string.status_fail)
@@ -112,6 +108,91 @@ abstract class KrispPageActivity : AppCompatActivity() {
         } else {
             null
         }
+    }
+
+    // --- The processed audio of the last run.
+
+    /** Makes [audio] the page's processed audio (not saved yet), freeing the previous one. */
+    protected fun setProcessedAudio(audio: ProcessedAudio) {
+        processedAudio?.buffer?.release()
+        processedAudio = audio
+        processedSaved = false
+    }
+
+    /** Frees the processed audio, and forgets the setting it was measured with. */
+    protected fun releaseProcessedAudio() {
+        processedAudio?.buffer?.release()
+        processedAudio = null
+        processedSaved = false
+        lastRunLowPrecision = null
+    }
+
+    /** The low-precision setting the shown result was measured with (the checkbox may have changed since). */
+    protected fun precisionText(): String {
+        val cpuFp16 = getString(if (KrispSdk.cpuHasFp16) R.string.txt_yes else R.string.txt_no)
+        return when (lastRunLowPrecision) {
+            null -> getString(R.string.txt_precision_none, cpuFp16)
+            true -> getString(R.string.txt_precision, getString(R.string.txt_on), cpuFp16)
+            false -> getString(R.string.txt_precision, getString(R.string.txt_off), cpuFp16)
+        }
+    }
+
+    /** Asks where to save the processed audio, suggesting [fileName], and saves it there as a WAV. */
+    protected fun saveProcessedAudio(fileName: String) {
+        if (processedAudio != null) createWavDocument.launch(fileName)
+    }
+
+    private val createWavDocument = registerForActivityResult(ActivityResultContracts.CreateDocument("audio/wav")) { uri: Uri? ->
+        val audio = processedAudio
+        if (uri == null || audio == null) {
+            if (audio != null) statusView.text = getString(R.string.txt_save_canceled)
+            return@registerForActivityResult
+        }
+        // A header made for the audio actually written: an input file's may give a wrong size.
+        val header = monoWavHeader(audio.audioFormat, audio.bitsPerSample, audio.sampleRate, audio.buffer.size)
+        // Hundreds of MB can take a while to write: do it off the UI thread, with the page's controls locked so the
+        // buffer can't be freed (e.g. by loading another file) while it's being written.
+        isSaving = true
+        statusView.text = getString(R.string.txt_saving)
+        refreshUi()
+        lifecycleScope.launch {
+            try {
+                withContext(Dispatchers.IO) {
+                    // "wt" truncates an existing file first. With "w", some providers keep the rest of a longer old
+                    // file after the new data.
+                    contentResolver.openFileDescriptor(uri, "wt")?.use { pfd ->
+                        // Header first, then the samples straight from native memory, on the same file descriptor.
+                        // The stream isn't closed: that would close the descriptor the samples still go to.
+                        FileOutputStream(pfd.fileDescriptor).write(header)
+                        audio.buffer.writeTo(pfd.fd)
+                    } ?: throw IllegalStateException("Unable to open the destination file")
+                }
+                processedSaved = true
+                statusView.text = getString(R.string.txt_saved_to, displayName(uri))
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (t: Throwable) {
+                processedSaved = false
+                statusView.text = getString(R.string.txt_save_failed, t.message ?: t.javaClass.simpleName)
+                Log.e(TAG, "Saving the processed audio failed for $uri", t)
+            } finally {
+                isSaving = false
+                if (isDestroyed) {
+                    audio.buffer.release() // onDestroy left it to us, it was being written
+                } else {
+                    refreshUi()
+                }
+            }
+        }
+    }
+
+    override fun onDestroy() {
+        if (!isSaving) {
+            // A save in progress frees the buffer itself when it's done writing.
+            processedAudio?.buffer?.release()
+            processedAudio = null
+        }
+        super.onDestroy()
     }
 
     // --- Model picking: the Files picker, or (long press) a folder to choose a .kef from.

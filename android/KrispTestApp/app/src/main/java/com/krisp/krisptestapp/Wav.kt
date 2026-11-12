@@ -70,8 +70,8 @@ fun monoWavHeader(audioFormat: Int, bitsPerSample: Int, sampleRate: Int, dataByt
     }.array()
 }
 
-/** The 44-byte header of a mono IEEE float (32-bit) WAV whose audio is [dataBytes] long. */
-fun floatMonoWavHeader(sampleRate: Int, dataBytes: Long): ByteArray = monoWavHeader(3, 32, sampleRate, dataBytes)
+/** The WAV format tag of IEEE float samples (PCM is 1). */
+const val WAVE_FORMAT_IEEE_FLOAT = 3
 
 private fun InputStream.readNBytesOrThrow(n: Int): ByteArray {
     val buf = ByteArray(n)
