@@ -493,12 +493,11 @@ Java_com_krisp_krisptestapp_KrispSdk_krispLoadModel(
         JNIEnv* env, jclass /*clazz*/, jbyteArray modelBytes, jint modelSize) {
     if (modelBytes == nullptr || modelSize <= 0) return -1;
 
-    // Option A: Pinned or copied pointer
     jboolean isCopy = JNI_FALSE;
     jbyte* modelDataPtr = env->GetByteArrayElements(modelBytes, &isCopy);
     if (!modelDataPtr) return -2;
 
-    int rc = 0; // stub return for now
+    int rc = 0;
 
     try {
         KrispLibrary::singletone()->loadModel(modelDataPtr, modelSize);
@@ -549,18 +548,16 @@ Java_com_krisp_krisptestapp_KrispSdk_krispStartNcSessionPcmFloat(JNIEnv *env,
                                                                            jclass /*clazz*/,
                                                                            jint sampling_rate,
                                                                            jboolean low_precision) {
-    {
-        try {
-            KrispLibrary::singletone()->startSessionPcmFloat(static_cast<unsigned int>(sampling_rate),
-                                                             low_precision == JNI_TRUE);
-            return JNI_TRUE;
-        } catch (const std::exception &err) {
-            logAppError("Creating the float NC session failed", err.what());
-            return JNI_FALSE;
-        } catch (...) {
-            logAppError("Creating the float NC session failed", "unknown error");
-            return JNI_FALSE;
-        }
+    try {
+        KrispLibrary::singletone()->startSessionPcmFloat(static_cast<unsigned int>(sampling_rate),
+                                                         low_precision == JNI_TRUE);
+        return JNI_TRUE;
+    } catch (const std::exception &err) {
+        logAppError("Creating the float NC session failed", err.what());
+        return JNI_FALSE;
+    } catch (...) {
+        logAppError("Creating the float NC session failed", "unknown error");
+        return JNI_FALSE;
     }
 }
 extern "C"
@@ -568,18 +565,16 @@ JNIEXPORT jboolean JNICALL
 Java_com_krisp_krisptestapp_KrispSdk_krispStartNcSessionPcm16(JNIEnv *env, jclass /*clazz*/,
                                                                         jint sampling_rate,
                                                                         jboolean low_precision) {
-    {
-        try {
-            KrispLibrary::singletone()->startSessionPcm16(static_cast<unsigned int>(sampling_rate),
-                                                          low_precision == JNI_TRUE);
-            return JNI_TRUE;
-        } catch (const std::exception &err) {
-            logAppError("Creating the PCM16 NC session failed", err.what());
-            return JNI_FALSE;
-        } catch (...) {
-            logAppError("Creating the PCM16 NC session failed", "unknown error");
-            return JNI_FALSE;
-        }
+    try {
+        KrispLibrary::singletone()->startSessionPcm16(static_cast<unsigned int>(sampling_rate),
+                                                      low_precision == JNI_TRUE);
+        return JNI_TRUE;
+    } catch (const std::exception &err) {
+        logAppError("Creating the PCM16 NC session failed", err.what());
+        return JNI_FALSE;
+    } catch (...) {
+        logAppError("Creating the PCM16 NC session failed", "unknown error");
+        return JNI_FALSE;
     }
 }
 

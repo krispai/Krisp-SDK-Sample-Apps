@@ -16,11 +16,8 @@ import java.io.OutputStream
  */
 class NativeAudioBuffer private constructor(private var handle: Long) : OutputStream() {
 
+    // The native library is loaded by KrispSdk, which KrispTestApplication initializes before any page exists.
     companion object {
-        init {
-            System.loadLibrary("krisptestapp")
-        }
-
         const val DEFAULT_CHUNK_BYTES = 16 * 1024 * 1024
 
         /** Allocates [capacity] bytes in buffers of [chunkBytes]; throws [OutOfMemoryError] if the device can't. */
