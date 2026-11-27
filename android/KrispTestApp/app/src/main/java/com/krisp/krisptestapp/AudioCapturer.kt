@@ -286,10 +286,11 @@ class AudioCapturer(
     private fun readFrame(record: AudioRecord, frame: FloatArray, pcm16: ShortArray?): Boolean {
         var read = 0
         while (read < samplesPerFrame) {
-            val n = if (pcm16 == null) {
+            // Float capture exists from API 23 (see encoding()); below it there is always a pcm16 buffer.
+            val n = if (Build.VERSION.SDK_INT >= 23 && pcm16 == null) {
                 readFloats(record, frame, read, samplesPerFrame - read)
             } else {
-                record.read(pcm16, read, samplesPerFrame - read)
+                record.read(checkNotNull(pcm16), read, samplesPerFrame - read)
             }
             if (n < 0) throw IllegalStateException("Reading the microphone failed (AudioRecord error $n)")
             if (n == 0 && stopRequested.get()) return false // a blocking read that returns nothing: don't spin
