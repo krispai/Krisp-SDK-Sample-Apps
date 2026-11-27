@@ -135,11 +135,18 @@ public:
         return true;
     }
 
-    // Appends len bytes of the Java array, starting at off.
+    // Appends len bytes of the Java array, starting at off. All or nothing: a failed write leaves the buffer as it was.
     bool write(JNIEnv *env, jbyteArray src, jint off, jint len) {
         if (off < 0 || len < 0 || static_cast<size_t>(len) > _capacity - _size) {
             return false;
         }
+        // Checked before anything is copied: a range past the array's end would otherwise fail in GetByteArrayRegion
+        // only after the chunks before it were filled.
+        const jsize srcLen = env->GetArrayLength(src);
+        if (off > srcLen || len > srcLen - off) {
+            return false;
+        }
+        const size_t sizeBefore = _size;
         size_t copied = 0;
         while (copied < static_cast<size_t>(len)) {
             const size_t chunkIndex = _size / _chunkSize;
@@ -148,6 +155,7 @@ public:
             env->GetByteArrayRegion(src, off + static_cast<jint>(copied), static_cast<jsize>(n),
                                     reinterpret_cast<jbyte *>(_chunks[chunkIndex].get() + chunkOffset));
             if (env->ExceptionCheck()) {
+                _size = sizeBefore; // drop what was copied
                 return false;
             }
             copied += n;
