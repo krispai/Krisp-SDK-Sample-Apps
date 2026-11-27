@@ -12,6 +12,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.launch
 import android.util.Log
+import android.view.WindowManager
 import android.widget.TextView
 import java.io.IOException
 import java.util.concurrent.atomic.AtomicBoolean
@@ -175,6 +176,8 @@ class WavProcessActivity : KrispPageActivity() {
         lastRunLowPrecision = lowPrecision // shown with the stats while this run goes on
         stopRequested.set(false)
         isProcessing = true
+        // A long run must be measured with the screen on: with it off, the phone slows down or parks its cores.
+        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         KrispSdk.takeLastError() // drop older errors: only this run's should show up in its error dialog
         binding.textProcessStatus.text = getString(R.string.txt_process_in_progress)
 
@@ -216,6 +219,7 @@ class WavProcessActivity : KrispPageActivity() {
                 showError(getString(R.string.title_processing_error), KrispSdk.withSdkError(t.message ?: t.javaClass.simpleName))
             } finally {
                 isProcessing = false
+                window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
                 if (!isDestroyed) refreshUi()
             }
         }
