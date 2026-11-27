@@ -92,6 +92,8 @@
     <string name="txt_capture_interval_none">Last 10 s: –</string>
     <string name="txt_mhz">%1$d MHz</string>
     <string name="txt_mhz_unknown">\? MHz</string>
+    <string name="txt_capture_lost">Mic audio lost: %1$.2f s</string>
+    <string name="txt_capture_lost_none">Mic audio lost: –</string>
     <string name="txt_capture_blocks">Blocks processed: %1$d</string>
 
     <string name="title_capture_error">Audio Capture Error</string>

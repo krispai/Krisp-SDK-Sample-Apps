@@ -221,6 +221,12 @@
             style="@style/InfoLine"
             tools:text="Last 10 s: avg 0.268 ms · max 0.911 ms · cpu7 @ 2400 MHz" />
 
+        <!-- Microphone audio the recorder dropped because the capture thread fell behind; red when there is any -->
+        <TextView
+            android:id="@+id/text_capture_lost"
+            style="@style/InfoLine"
+            tools:text="Mic audio lost: 0.00 s" />
+
         <TextView
             android:id="@+id/text_capture_blocks"
             style="@style/InfoLine"

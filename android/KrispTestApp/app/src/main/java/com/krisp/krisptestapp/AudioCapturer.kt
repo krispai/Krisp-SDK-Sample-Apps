@@ -41,6 +41,8 @@ data class CaptureStats(
     val maxFrameNanos: Long,
     val blocksProcessed: Int,
     val elapsedNanos: Long,
+    /** Microphone audio the recorder had to drop because the capture thread fell behind, see [LostAudioTracker]. */
+    val lostNanos: Long,
     val lastInterval: CaptureInterval?,
 ) {
     val capturedSeconds: Double get() = capturedFrames * frameMs / 1000.0
@@ -52,6 +54,59 @@ data class CaptureStats(
     val cpuLoadPercent: Double get() = if (processedSeconds > 0) ncSeconds / processedSeconds * 100 else 0.0
     val avgFrameMs: Double get() = if (processedFrames > 0) ncNanos / 1e6 / processedFrames else 0.0
     val maxFrameMs: Double get() = maxFrameNanos / 1e6
+    val lostSeconds: Double get() = lostNanos / 1e9
+}
+
+/**
+ * Counts microphone audio the recorder had to drop. The recorder buffers at most [bufferNanos] of audio: when the
+ * capture thread is further behind the wall clock than that (a frame that stalled, a thread that didn't get to run),
+ * the audio beyond the buffer is gone, with no error from AudioRecord. The count is good to about one HAL period, as
+ * the pipeline in front of the buffer holds that much more.
+ *
+ * Fed by the capture thread with the time each frame of [frameNanos] was read at; [lostNanos] may be read anywhere.
+ */
+internal class LostAudioTracker(
+    private val bufferNanos: Long,
+    private val frameNanos: Long,
+    private val intervalFrames: Int,
+) {
+    private companion object {
+        // The audio clock and the system clock may drift apart: followed up to this rate.
+        const val MAX_DRIFT_PPM = 200L
+    }
+
+    private var frames = 0L
+    private var firstFrameNanos = 0L
+    // How far behind the wall clock the captured audio is with nothing buffered: the lag the run started with, clock
+    // drift since, and the audio lost so far.
+    private var baselineNanos = 0L
+    private var intervalMinBehind = Long.MAX_VALUE
+
+    @Volatile
+    var lostNanos = 0L
+        private set
+
+    fun onFrameRead(nowNanos: Long) {
+        if (frames == 0L) firstFrameNanos = nowNanos
+        var behind = (nowNanos - firstFrameNanos) - frames * frameNanos - baselineNanos
+        frames++
+        if (behind > bufferNanos) {
+            // More than the recorder can hold: the rest was dropped, and stays missing from here on.
+            val lost = behind - bufferNanos
+            lostNanos += lost
+            baselineNanos += lost
+            behind = bufferNanos
+        }
+        if (behind < intervalMinBehind) intervalMinBehind = behind
+        if (frames % intervalFrames == 0L) {
+            // The least the thread was behind in this interval is baseline error. Captured audio can't be ahead of
+            // time, so a negative value is taken in full. A positive one is clock drift: followed only as fast as
+            // clocks drift, so that a thread which keeps falling behind isn't taken for drift.
+            val maxDrift = intervalFrames * frameNanos * MAX_DRIFT_PPM / 1_000_000
+            baselineNanos += minOf(intervalMinBehind, maxDrift)
+            intervalMinBehind = Long.MAX_VALUE
+        }
+    }
 }
 
 /**
@@ -62,7 +117,8 @@ data class CaptureStats(
  * Benchmark hygiene: every buffer (the output, the run's frame and blocks) is allocated before capture starts;
  * capture runs at urgent audio priority; NC is timed natively around the SDK's process(), frame by frame, so
  * [CaptureStats.maxFrameNanos] is real in both modes; stats are counters read with [snapshot] (the audio threads never
- * post UI work).
+ * post UI work). Microphone audio the recorder dropped because the capture thread fell behind is counted
+ * ([CaptureStats.lostNanos]).
  *
  * Capture stops after [durationMinutes], on [stop] (the captured audio is still processed) or [cancel] (it isn't), or
  * on an error. Then the run is freed and [onFinished] is called once, from a capture thread.
@@ -133,6 +189,7 @@ class AudioCapturer(
     @Volatile private var lastInterval: CaptureInterval? = null
     @Volatile private var captureError: Throwable? = null
     @Volatile private var ncError: Throwable? = null
+    @Volatile private var lostAudio: LostAudioTracker? = null
 
     // The processing thread's current diagnostics interval (one processing thread per run).
     private var intervalFrames = 0
@@ -141,7 +198,8 @@ class AudioCapturer(
 
     fun snapshot() = CaptureStats(
         mode, sampleRate, FRAME_MS, capturedFrames.get(), processedFrames.get(), ncNanos.get(), maxFrameNanos.get(),
-        blocksProcessed.get(), if (startNanos == 0L) 0 else System.nanoTime() - startNanos, lastInterval
+        blocksProcessed.get(), if (startNanos == 0L) 0 else System.nanoTime() - startNanos,
+        lostAudio?.lostNanos ?: 0, lastInterval
     )
 
     /** Starts capturing. Needs the RECORD_AUDIO permission; throws if the microphone can't be opened. */
@@ -161,6 +219,14 @@ class AudioCapturer(
             record.release()
             throw IllegalStateException("The microphone couldn't be opened ($sampleRate Hz)")
         }
+
+        // What the recorder really buffers (it may round the request up): beyond that, captured audio is dropped.
+        val bufferFrames = if (Build.VERSION.SDK_INT >= 23) record.bufferSizeInFrames else bufferBytes / bytesPerSample
+        lostAudio = LostAudioTracker(
+            bufferNanos = bufferFrames * 1_000_000_000L / sampleRate,
+            frameNanos = FRAME_MS * 1_000_000L,
+            intervalFrames = INTERVAL_FRAMES,
+        )
 
         startNanos = System.nanoTime()
         try {
@@ -202,6 +268,7 @@ class AudioCapturer(
             while (!stopRequested.get() && capturedFrames.get() < durationFrames && ncError == null) {
                 if (!readFrame(record, frame, pcm16)) break
                 capturedFrames.incrementAndGet()
+                lostAudio?.onFrameRead(System.nanoTime())
                 when (mode) {
                     CaptureMode.REALTIME -> {
                         val nanos = KrispSdk.processCaptureFrame(run, frame, 0, output)
@@ -327,10 +394,11 @@ class AudioCapturer(
             )
             lastInterval = interval
             Log.i(TAG, String.format(Locale.US,
-                "%s t=%.0fs last 10 s: avg %.3f ms, max %.3f ms per frame, cpu%d @ %s; total load %.2f%%",
+                "%s t=%.0fs last 10 s: avg %.3f ms, max %.3f ms per frame, cpu%d @ %s; total load %.2f%%, " +
+                    "mic audio lost %.2f s",
                 mode, interval.endSeconds, interval.avgFrameMs, interval.maxFrameMs, interval.cpu,
                 if (interval.cpuMhz > 0) "${interval.cpuMhz} MHz" else "? MHz",
-                ncNanos.get() / 1e9 / (total * FRAME_MS / 1000.0) * 100))
+                ncNanos.get() / 1e9 / (total * FRAME_MS / 1000.0) * 100, (lostAudio?.lostNanos ?: 0) / 1e9))
             intervalFrames = 0
             intervalNanos = 0
             intervalMaxNanos = 0

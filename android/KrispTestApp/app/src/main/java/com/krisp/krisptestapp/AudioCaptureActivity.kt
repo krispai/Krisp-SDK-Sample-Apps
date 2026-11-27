@@ -3,6 +3,7 @@ package com.krisp.krisptestapp
 import android.Manifest
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.content.res.ColorStateList
 import android.net.Uri
 import android.os.Bundle
 import android.os.Handler
@@ -49,6 +50,8 @@ class AudioCaptureActivity : KrispPageActivity() {
 
     // Stats of the shown capture, null when there is none.
     private var lastStats: CaptureStats? = null
+    // The stat lines' normal text color: the lost audio line turns red when audio was lost, and back.
+    private lateinit var infoTextColors: ColorStateList
 
     private val isCapturing: Boolean
         get() = capturer != null
@@ -89,6 +92,7 @@ class AudioCaptureActivity : KrispPageActivity() {
         applySystemBarInsets(binding.root)
 
         binding.textSdkVersion.text = getString(R.string.txt_sdk_version, KrispSdk.version)
+        infoTextColors = binding.textCaptureLost.textColors
 
         binding.buttonModelFile.setOnClickListener { openModelPicker() }
         binding.buttonModelFile.setOnLongClickListener {
@@ -269,6 +273,7 @@ class AudioCaptureActivity : KrispPageActivity() {
         capturer = null
         captureOutput = null
         Log.i(TAG, "Capture finished: $stats" + (error?.let { ", error: $it" } ?: ""))
+        if (stats.lostNanos > 0) Log.w(TAG, "The recorder dropped ${stats.lostSeconds} s of microphone audio")
         if (isDestroyed) {
             output?.release()
             return
@@ -361,6 +366,8 @@ class AudioCaptureActivity : KrispPageActivity() {
             binding.textCaptureCpu.text = getString(R.string.txt_capture_cpu_none)
             binding.textCaptureFrames.text = getString(R.string.txt_capture_frames_none)
             binding.textCaptureInterval.text = getString(R.string.txt_capture_interval_none)
+            binding.textCaptureLost.text = getString(R.string.txt_capture_lost_none)
+            binding.textCaptureLost.setTextColor(infoTextColors)
             binding.textCaptureBlocks.visibility = View.GONE
             return
         }
@@ -379,6 +386,12 @@ class AudioCaptureActivity : KrispPageActivity() {
                 R.string.txt_capture_interval, interval.avgFrameMs, interval.maxFrameMs, interval.cpu,
                 if (interval.cpuMhz > 0) getString(R.string.txt_mhz, interval.cpuMhz) else getString(R.string.txt_mhz_unknown)
             )
+        }
+        binding.textCaptureLost.text = getString(R.string.txt_capture_lost, stats.lostSeconds)
+        if (stats.lostNanos > 0) {
+            binding.textCaptureLost.setTextColor(ContextCompat.getColor(this, R.color.status_fail))
+        } else {
+            binding.textCaptureLost.setTextColor(infoTextColors)
         }
         if (stats.mode == CaptureMode.DISTRIBUTED) {
             binding.textCaptureBlocks.visibility = View.VISIBLE
